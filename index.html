@@ -1862,6 +1862,53 @@
         display: none;
       }
 
+      /* ── Gist sync ── */
+      .sync-status {
+        margin-top: 10px;
+        font-family: var(--mono);
+        font-size: 0.65rem;
+        color: var(--text2);
+        letter-spacing: 0.3px;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .sync-status.ok { color: var(--verde); }
+      .sync-status.err { color: var(--rojo); }
+      .sync-status.busy i { animation: syncSpin 1s linear infinite; }
+      @keyframes syncSpin { to { transform: rotate(360deg); } }
+      .sync-field { margin-bottom: 12px; }
+      .sync-field label {
+        display: block;
+        font-family: var(--mono);
+        font-size: 0.65rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.5px;
+        color: var(--text2);
+        margin-bottom: 4px;
+      }
+      .sync-input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 8px 10px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        font-family: var(--mono);
+        font-size: 0.8rem;
+        color: var(--text);
+        border-radius: var(--r-sm);
+        outline: none;
+      }
+      .sync-input:focus { border-color: var(--accent); }
+      .sync-help {
+        font-size: 0.72rem;
+        color: var(--text2);
+        line-height: 1.45;
+        margin-bottom: 14px;
+      }
+      .sync-help a { color: var(--accent); }
+
       /* ============================================
        FULLSCREEN TIMER OVERLAY
     ============================================ */
@@ -2868,7 +2915,11 @@
             >
               <i class="ph ph-download-simple"></i> Importar
             </button>
+            <button class="btn-data" onclick="openSyncModal()">
+              <i class="ph ph-cloud-arrow-up"></i> Sync
+            </button>
           </div>
+          <div class="sync-status" id="syncStatus"></div>
           <input
             type="file"
             id="importFile"
@@ -2943,6 +2994,31 @@
         <div class="modal-footer">
           <button class="btn" onclick="closeEditSession()">Cancelar</button>
           <button class="btn btn-primary" onclick="confirmEditSession()"><i class="ph ph-check"></i> Guardar</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- GIST SYNC MODAL -->
+    <div id="syncModal" class="modal-bg" style="display: none">
+      <div class="modal">
+        <div class="modal-title"><i class="ph ph-cloud-arrow-up"></i> Sincronizar con GitHub Gist</div>
+        <p class="sync-help">
+          Crea un token en
+          <a href="https://github.com/settings/tokens/new?scopes=gist&description=Foco%20sync" target="_blank" rel="noopener">github.com/settings/tokens</a>
+          con permiso <b>gist</b>. En el primer dispositivo deja el Gist ID vacío y se creará uno privado; en los demás pega el mismo ID.
+        </p>
+        <div class="sync-field">
+          <label for="syncToken">Token</label>
+          <input class="sync-input" id="syncToken" type="password" autocomplete="off" placeholder="ghp_…" />
+        </div>
+        <div class="sync-field">
+          <label for="syncGistId">Gist ID</label>
+          <input class="sync-input" id="syncGistId" type="text" autocomplete="off" placeholder="(vacío = crear nuevo)" />
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-discard" id="syncDisconnectBtn" onclick="disconnectSync()">Desconectar</button>
+          <button class="btn" onclick="closeSyncModal()">Cancelar</button>
+          <button class="btn btn-primary" onclick="saveSyncCfg()"><i class="ph ph-check"></i> Guardar</button>
         </div>
       </div>
     </div>
@@ -3116,10 +3192,59 @@
         } catch {}
       }
 
+      // ── Change tracking (for sync merge) ──
+      // Every item in projects/tasks/sessions gets `_u` (last-modified ms) and
+      // removed items leave a tombstone in S.deleted, so two devices can merge
+      // instead of overwriting each other.
+      const SYNC_COLLS = { projects: "p", tasks: "t", sessions: "s" };
+      let _snap = null; // key -> JSON of item (without _u) at last save
+
+      const _itemJson = (it) => {
+        const { _u, ...rest } = it;
+        return JSON.stringify(rest);
+      };
+
+      function _takeSnap() {
+        _snap = new Map();
+        for (const [coll, pre] of Object.entries(SYNC_COLLS))
+          for (const it of S[coll] || []) _snap.set(pre + ":" + it.id, _itemJson(it));
+        _snap.set("__stats", JSON.stringify(S.stats));
+      }
+
+      function _stampChanges() {
+        if (!_snap) return _takeSnap();
+        const now = Date.now();
+        if (!S.deleted || typeof S.deleted !== "object") S.deleted = {};
+        const seen = new Set();
+        let changed = false;
+        for (const [coll, pre] of Object.entries(SYNC_COLLS)) {
+          for (const it of S[coll] || []) {
+            const k = pre + ":" + it.id;
+            seen.add(k);
+            const j = _itemJson(it);
+            if (_snap.get(k) !== j) {
+              it._u = now;
+              delete S.deleted[k];
+              changed = true;
+            }
+          }
+        }
+        for (const k of _snap.keys())
+          if (!seen.has(k)) {
+            S.deleted[k] = now;
+            changed = true;
+          }
+        if (_snap.get("__stats") !== JSON.stringify(S.stats)) changed = true;
+        _takeSnap();
+        return changed;
+      }
+
       function saveS() {
+        const changed = _stampChanges();
         try {
           localStorage.setItem(KEY, JSON.stringify(S));
         } catch {}
+        if (changed) scheduleSync();
       }
 
       const fmtTime = (n) => {
@@ -4732,6 +4857,228 @@
         r.readAsText(file);
       }
 
+      // ─── GIST SYNC ────────────────────────────────────────────────────────────────
+      const SYNC_CFG_KEY = "foco_sync";
+      const SYNC_FILE = "foco-sync.json";
+      let syncCfg = { token: "", gistId: "", lastSync: 0 };
+      let _syncTimer = null;
+      let _syncBusy = false;
+      let _syncAgain = false;
+
+      function loadSyncCfg() {
+        try {
+          const raw = localStorage.getItem(SYNC_CFG_KEY);
+          if (raw) syncCfg = Object.assign(syncCfg, JSON.parse(raw));
+        } catch {}
+      }
+      function saveSyncCfg_() {
+        try {
+          localStorage.setItem(SYNC_CFG_KEY, JSON.stringify(syncCfg));
+        } catch {}
+      }
+      const syncEnabled = () => !!(syncCfg.token && syncCfg.gistId);
+
+      function setSyncStatus(state, msg) {
+        const el = document.getElementById("syncStatus");
+        if (!el) return;
+        const icon = { ok: "ph-check-circle", err: "ph-warning-circle", busy: "ph-arrows-clockwise", off: "ph-cloud-slash" }[state] || "ph-cloud";
+        el.className = "sync-status " + state;
+        el.innerHTML = `<i class="ph ${icon}"></i> ${esc(msg)}`;
+      }
+
+      function refreshSyncStatus() {
+        if (!syncEnabled()) return setSyncStatus("off", "Sync desactivado");
+        if (!syncCfg.lastSync) return setSyncStatus("", "Sync activo");
+        const t = new Date(syncCfg.lastSync);
+        setSyncStatus("ok", `Sincronizado ${t.toLocaleDateString()} ${t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
+      }
+
+      async function gh(path, opts = {}) {
+        const res = await fetch("https://api.github.com" + path, {
+          ...opts,
+          headers: {
+            Accept: "application/vnd.github+json",
+            Authorization: "Bearer " + syncCfg.token,
+            ...(opts.body ? { "Content-Type": "application/json" } : {}),
+          },
+          cache: "no-store",
+        });
+        if (!res.ok) {
+          const msg = res.status === 401 ? "Token inválido" : res.status === 404 ? "Gist no encontrado" : "GitHub " + res.status;
+          throw new Error(msg);
+        }
+        return res.json();
+      }
+
+      async function fetchRemote() {
+        const g = await gh("/gists/" + syncCfg.gistId);
+        const f = g.files && g.files[SYNC_FILE];
+        if (!f) return null;
+        let txt = f.content;
+        if (f.truncated && f.raw_url) txt = await (await fetch(f.raw_url, { cache: "no-store" })).text();
+        try {
+          return JSON.parse(txt);
+        } catch {
+          return null;
+        }
+      }
+
+      async function pushRemote(data) {
+        await gh("/gists/" + syncCfg.gistId, {
+          method: "PATCH",
+          body: JSON.stringify({ files: { [SYNC_FILE]: { content: JSON.stringify(data) } } }),
+        });
+      }
+
+      // Merge two states: union by id, newest `_u` wins, tombstones delete
+      // items not modified after the deletion.
+      function mergeStates(a, b) {
+        const out = defaults();
+        out.deleted = {};
+        for (const src of [a.deleted || {}, b.deleted || {}])
+          for (const [k, ts] of Object.entries(src)) out.deleted[k] = Math.max(out.deleted[k] || 0, ts);
+
+        for (const [coll, pre] of Object.entries(SYNC_COLLS)) {
+          const map = new Map();
+          for (const it of [...(a[coll] || []), ...(b[coll] || [])]) {
+            const cur = map.get(it.id);
+            if (!cur || (it._u || 0) > (cur._u || 0)) map.set(it.id, it);
+          }
+          out[coll] = [...map.values()].filter((it) => {
+            const del = out.deleted[pre + ":" + it.id];
+            return !del || (it._u || 0) > del;
+          });
+          // drop tombstones for items that were re-modified after deletion
+          for (const it of out[coll]) delete out.deleted[pre + ":" + it.id];
+        }
+        // keep original ordering stable-ish
+        out.sessions.sort((x, y) => (x.ts || x.id) - (y.ts || y.id));
+
+        const sa = a.stats || {}, sb = b.stats || {};
+        const la = sa.lastDate || "", lb = sb.lastDate || "";
+        out.stats =
+          la > lb ? { ...sa } : lb > la ? { ...sb } : { ...sa, streak: Math.max(sa.streak || 0, sb.streak || 0) };
+        return out;
+      }
+
+      const _stateSig = (st) =>
+        JSON.stringify([st.projects, st.tasks, st.sessions, st.stats, st.deleted || {}]);
+
+      function renderAll() {
+        renderProjects();
+        renderWorkingOn();
+        renderStats();
+        renderChart(chartMode);
+        renderProjectStats();
+        renderCalendar();
+        renderDaySessions();
+        refreshTodaySummary();
+        refreshPomoDots();
+      }
+
+      function scheduleSync(delay = 2500) {
+        if (!syncEnabled()) return;
+        clearTimeout(_syncTimer);
+        _syncTimer = setTimeout(() => syncNow(), delay);
+      }
+
+      async function syncNow(manual = false) {
+        if (!syncEnabled()) return;
+        if (_syncBusy) {
+          _syncAgain = true;
+          return;
+        }
+        if (!navigator.onLine) {
+          setSyncStatus("off", "Sin conexión — se sincronizará al volver");
+          return;
+        }
+        _syncBusy = true;
+        setSyncStatus("busy", "Sincronizando…");
+        try {
+          _stampChanges(); // capture any unsaved local edits
+          const remote = await fetchRemote();
+          const merged = remote ? mergeStates(S, remote) : mergeStates(S, defaults());
+          const localChanged = _stateSig(merged) !== _stateSig(S);
+          const remoteChanged = !remote || _stateSig(merged) !== _stateSig(remote);
+          if (remoteChanged) await pushRemote(merged);
+          // fold in anything edited locally while the requests were in flight
+          if (localChanged) {
+            _stampChanges();
+            S = Object.assign(defaults(), mergeStates(S, merged));
+          }
+          try {
+            localStorage.setItem(KEY, JSON.stringify(S));
+          } catch {}
+          _takeSnap();
+          if (localChanged) renderAll();
+          syncCfg.lastSync = Date.now();
+          saveSyncCfg_();
+          refreshSyncStatus();
+          if (manual) toast("¡Sincronizado!", "ok");
+        } catch (e) {
+          setSyncStatus("err", "Error de sync: " + e.message);
+          if (manual) toast(e.message, "err");
+        } finally {
+          _syncBusy = false;
+          if (_syncAgain) {
+            _syncAgain = false;
+            scheduleSync(500);
+          }
+        }
+      }
+
+      function openSyncModal() {
+        document.getElementById("syncToken").value = syncCfg.token;
+        document.getElementById("syncGistId").value = syncCfg.gistId;
+        document.getElementById("syncDisconnectBtn").style.display = syncEnabled() ? "" : "none";
+        document.getElementById("syncModal").style.display = "flex";
+      }
+      function closeSyncModal() {
+        document.getElementById("syncModal").style.display = "none";
+      }
+
+      async function saveSyncCfg() {
+        const token = document.getElementById("syncToken").value.trim();
+        let gistId = document.getElementById("syncGistId").value.trim();
+        // accept a full gist URL too
+        const m = gistId.match(/([0-9a-f]{20,})\/?$/i);
+        if (m) gistId = m[1];
+        if (!token) return toast("Falta el token", "err");
+        syncCfg.token = token;
+        try {
+          if (!gistId) {
+            setSyncStatus("busy", "Creando gist…");
+            _stampChanges();
+            const g = await gh("/gists", {
+              method: "POST",
+              body: JSON.stringify({
+                description: "Foco timer sync",
+                public: false,
+                files: { [SYNC_FILE]: { content: JSON.stringify(S) } },
+              }),
+            });
+            gistId = g.id;
+            toast("Gist creado — copia el ID al otro dispositivo", "inf");
+          }
+          syncCfg.gistId = gistId;
+          syncCfg.lastSync = 0;
+          saveSyncCfg_();
+          closeSyncModal();
+          await syncNow(true);
+        } catch (e) {
+          toast(e.message, "err");
+          setSyncStatus("err", "Error: " + e.message);
+        }
+      }
+
+      function disconnectSync() {
+        syncCfg = { token: "", gistId: "", lastSync: 0 };
+        saveSyncCfg_();
+        closeSyncModal();
+        refreshSyncStatus();
+        toast("Sync desconectado");
+      }
+
       // ─── KEYBOARD ─────────────────────────────────────────────────────────────────
       document.addEventListener("keydown", (e) => {
         if (e.target.tagName === "INPUT") return;
@@ -4746,6 +5093,17 @@
       // ─── INIT ─────────────────────────────────────────────────────────────────────
       (function init() {
         loadS();
+        _takeSnap();
+        loadSyncCfg();
+        refreshSyncStatus();
+        syncNow(); // no-op when sync isn't configured
+        document.addEventListener("visibilitychange", () => {
+          if (document.visibilityState === "visible") syncNow();
+        });
+        window.addEventListener("online", () => syncNow());
+        setInterval(() => {
+          if (document.visibilityState === "visible") syncNow();
+        }, 120000);
         loadPomoCfg();
         renderPomoCfg();
         checkStreakDecay();
